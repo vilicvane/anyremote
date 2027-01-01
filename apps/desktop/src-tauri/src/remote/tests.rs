@@ -999,3 +999,94 @@ fn host_session_restart_clears_ephemeral_live_positions_while_same_session_keeps
         assert!(obs.window_slots.is_empty());
     }
 }
+
+#[test]
+fn coalesced_asset_waiter_survives_leader_cancel_and_abandoned_queue_read_cleans_up() {
+    use anyremote_session::{WindowAsset, WindowBitmap};
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let config = RemoteConfig::profile(
+            "r1".into(),
+            "Host".into(),
+            "127.0.0.1:12345".parse().unwrap(),
+            PathBuf::from("client.json"),
+        );
+        let session = RemoteSession::new(config, Attempt(8), None, |_| {}, |_, _| {}, |_| {});
+        {
+            let mut obs = session.observer.observed.lock().unwrap();
+            obs.connection = Some((11, 21));
+            obs.allowed = true;
+        }
+
+        // Saturate all metadata permits so reads stay queued in `pool.acquire()`.
+        let permit_count = session.metadata_slots.available_permits() as u32;
+        let held_permits = session
+            .metadata_slots
+            .acquire_many(permit_count)
+            .await
+            .unwrap();
+
+        let leader_session = session.clone();
+        let leader = tokio::spawn(async move {
+            leader_session
+                .read_asset("w-11-21-77", WindowAssetKind::Icon)
+                .await
+        });
+        tokio::task::yield_now().await;
+
+        let waiter_session = session.clone();
+        let waiter = tokio::spawn(async move {
+            waiter_session
+                .read_asset("w-11-21-77", WindowAssetKind::Icon)
+                .await
+        });
+        tokio::task::yield_now().await;
+
+        // Abort the leader while the read is still queued; the coalesced waiter
+        // must keep the pending entry alive and receive the completed icon.
+        leader.abort();
+        let _ = leader.await;
+        tokio::task::yield_now().await;
+
+        let read_id = {
+            let obs = session.observer.observed.lock().unwrap();
+            assert_eq!(obs.reads.len(), 1);
+            *obs.reads.keys().next().unwrap()
+        };
+
+        let expected = WindowAsset::Icon(WindowBitmap {
+            width: 2,
+            height: 2,
+            rgba: [12, 34, 56, 255].repeat(4),
+        });
+        session.observer.complete_asset(
+            read_id,
+            21,
+            AssetTarget::Window(77, WindowAssetKind::Icon),
+            expected.clone(),
+        );
+        let got = waiter.await.unwrap().unwrap();
+        assert_eq!(got, expected);
+
+        // When ALL callers drop while queued for a permit, releasing the permit
+        // must cause the decoupled driver to remove the entry cleanly without
+        // attempting any host RPC.
+        let orphan_session = session.clone();
+        let orphan = tokio::spawn(async move {
+            orphan_session
+                .read_asset("w-11-21-78", WindowAssetKind::Icon)
+                .await
+        });
+        tokio::task::yield_now().await;
+        assert_eq!(session.observer.observed.lock().unwrap().reads.len(), 1);
+        orphan.abort();
+        let _ = orphan.await;
+        drop(held_permits);
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(session.observer.observed.lock().unwrap().reads.is_empty());
+    });
+}

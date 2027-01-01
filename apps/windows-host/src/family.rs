@@ -968,7 +968,8 @@ impl Catalog {
         // SAFETY: read-only optional shell PID lookup; absent shell retains PID 0.
         unsafe { GetWindowThreadProcessId(shell_hwnd, Some(&mut shell_pid)) };
         // Compute topological ownership once per window with one consistent
-        // retained-root predicate across both passes.
+        // retained-root predicate across both passes, collapsing hidden/zero-
+        // extent stubs and excluded modal dimming backdrops along `GW_OWNER`.
         let is_retained_root = |owner_id: u64| {
             old.contains(&owner_id)
                 || self.desktop_apps.contains_key(&owner_id)
@@ -977,23 +978,48 @@ impl Catalog {
                     .values()
                     .any(|app| app.seeds.contains(&owner_id))
         };
-        let effectively_unowned: Vec<bool> = desktop
+        let effective_owners: Vec<native::desktop_windows::EffectiveOwner> = desktop
             .windows
             .iter()
             .map(|window| {
-                window.class_name != "#32768"
-                    && native::desktop_windows::is_effectively_unowned(
+                if window.class_name == "#32768" {
+                    match window
+                        .snapshot
+                        .owner
+                        .or_else(|| menu_owner(window.snapshot.thread_id))
+                    {
+                        Some(first_owner) => native::desktop_windows::resolve_owner_chain(
+                            window.snapshot.hwnd,
+                            first_owner,
+                            &desktop,
+                            &by_window_hwnd,
+                            is_retained_root,
+                        ),
+                        None => native::desktop_windows::EffectiveOwner::Blocked {
+                            unavailable_gap: false,
+                        },
+                    }
+                } else {
+                    native::desktop_windows::resolve_effective_owner(
                         window,
                         &desktop,
                         &by_window_hwnd,
                         is_retained_root,
                     )
+                }
             })
             .collect();
         let mut threads_with_root: HashSet<(u32, u32)> = HashSet::new();
-        for (window, &unowned) in desktop.windows.iter().zip(&effectively_unowned) {
+        for (window, &effective_owner) in desktop.windows.iter().zip(&effective_owners) {
             let id = window.target.id().value();
             if self.dismissed_transient_popups.contains(&id) {
+                continue;
+            }
+            let explicit = self
+                .applications
+                .values()
+                .any(|app| app.seeds.contains(&id));
+            if !explicit && native::desktop_windows::is_dimmer_or_dismiss_backdrop(window) {
                 continue;
             }
             // On Windows, a normal taskbar-minimized window retains WS_VISIBLE.
@@ -1005,10 +1031,11 @@ impl Catalog {
             if hidden || empty {
                 continue;
             }
-            let explicit = self
-                .applications
-                .values()
-                .any(|app| app.seeds.contains(&id));
+            let unowned = window.class_name != "#32768"
+                && matches!(
+                    effective_owner,
+                    native::desktop_windows::EffectiveOwner::Unowned
+                );
             let is_desktop_ordinary_root = desktop_roots.is_some_and(|roots| roots.contains(&id))
                 && !desktop_overlays.is_some_and(|overlays| overlays.contains(&id))
                 && !self.transient_popups.contains_key(&id);
@@ -1025,7 +1052,7 @@ impl Catalog {
             }
         }
         let mut facts = Vec::new();
-        for (window, &unowned) in desktop.windows.iter().zip(&effectively_unowned) {
+        for (window, &effective_owner) in desktop.windows.iter().zip(&effective_owners) {
             let id = window.target.id().value();
             if self.dismissed_transient_popups.contains(&id) {
                 continue;
@@ -1034,6 +1061,9 @@ impl Catalog {
                 .applications
                 .values()
                 .any(|app| app.seeds.contains(&id));
+            if !explicit && native::desktop_windows::is_dimmer_or_dismiss_backdrop(window) {
+                continue;
+            }
             let allow_hidden_seed = self
                 .applications
                 .values()
@@ -1049,16 +1079,21 @@ impl Catalog {
                 continue;
             }
             let menu = window.class_name == "#32768";
-            let owner = window.snapshot.owner.or_else(|| {
-                menu.then(|| menu_owner(window.snapshot.thread_id))
-                    .flatten()
-            });
+            let unowned = !menu
+                && matches!(
+                    effective_owner,
+                    native::desktop_windows::EffectiveOwner::Unowned
+                );
             if self
                 .members
                 .get(&id)
                 .is_some_and(|member| !previous_desktop_apps.contains(&member.app_id))
-                && owner
-                    .is_some_and(|owner| desktop.unavailable.iter().any(|gap| gap.hwnd == owner))
+                && matches!(
+                    effective_owner,
+                    native::desktop_windows::EffectiveOwner::Blocked {
+                        unavailable_gap: true
+                    }
+                )
             {
                 return Err(anyremote_windows_control::Error::StateChanged.into());
             }
@@ -1103,10 +1138,11 @@ impl Catalog {
                 pid: window.snapshot.pid,
                 hosted_pid,
                 thread_id: window.snapshot.thread_id,
-                parent: if unowned {
-                    None
-                } else {
-                    owner.and_then(|owner| by_handle.get(&(owner.0 as usize)).copied())
+                parent: match effective_owner {
+                    native::desktop_windows::EffectiveOwner::OwnedBy(owner_hwnd) => {
+                        by_handle.get(&(owner_hwnd.0 as usize)).copied()
+                    }
+                    _ => None,
                 },
                 menu,
                 independent: !menu
@@ -1114,7 +1150,7 @@ impl Catalog {
                     && !cloaked_uwp_frame
                     && !is_desktop_overlay
                     && !frameless_popup
-                    && !(is_frameless && owner.is_some())
+                    && !(is_frameless && window.snapshot.owner.is_some())
                     && !(tool_popup && has_thread_root)
                     && unowned
                     && window.style.0 & WS_CHILD.0 == 0

@@ -917,6 +917,7 @@ fn explorer_snap_layouts_and_xaml_shell_flyouts_are_excluded_from_overlays() {
         "MultitaskingViewFrame",
         "ForegroundStaging",
         "Shell_Dim",
+        "Shell_SystemDim",
         "Shell_LightDismissOverlay",
     ] {
         assert!(
@@ -1061,5 +1062,277 @@ fn eligible_cached_handles_discover_visible_stub_owned_apps_and_untracked_gaps()
             !cache.uncloaked_revisions.contains_key(&props_id),
             "cloaked window must be evicted from uncloaked_revisions"
         );
+    });
+}
+
+#[test]
+fn modal_dimmer_backdrops_are_excluded_and_unwrap_owned_dialogs_generically() {
+    run(|| {
+        use windows::Win32::{
+            Foundation::COLORREF,
+            Graphics::Gdi::{
+                GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
+            },
+        };
+
+        let _pixels = super::super::PhysicalPixels::new().unwrap();
+        let mut mon = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: read-only primary monitor work area query on private desktop.
+        unsafe {
+            let hmon = MonitorFromPoint(
+                windows::Win32::Foundation::POINT { x: 0, y: 0 },
+                MONITOR_DEFAULTTOPRIMARY,
+            );
+            assert!(GetMonitorInfoW(hmon, &mut mon).as_bool());
+        }
+        let work = mon.rcWork;
+        let work_w = (work.right - work.left).max(320);
+        let work_h = (work.bottom - work.top).max(240);
+
+        let create_rect =
+            |ex: WINDOW_EX_STYLE, style: WINDOW_STYLE, rect: [i32; 4], owner: Option<HWND>| {
+                // SAFETY: private non-input test desktop fixture destroyed by Fixture::drop.
+                Fixture(unsafe {
+                    CreateWindowExW(
+                        ex,
+                        w!("STATIC"),
+                        w!(""),
+                        style,
+                        rect[0],
+                        rect[1],
+                        rect[2],
+                        rect[3],
+                        owner,
+                        None,
+                        None,
+                        None,
+                    )
+                    .unwrap()
+                })
+            };
+
+        // 1. Structural unowned monitor-covering dimmer (matching Shell_SystemDim)
+        //    chained through a 0x0 proxy owning a centered WS_EX_APPWINDOW dialog
+        //    (matching Windows Defender Firewall's Shell_SystemDialog).
+        let zero_proxy = create_rect(
+            WINDOW_EX_STYLE(0),
+            WS_POPUP | WS_VISIBLE,
+            [0, 0, 0, 0],
+            None,
+        );
+        let sys_dimmer = create_rect(
+            WS_EX_LAYERED,
+            WS_POPUP | WS_VISIBLE,
+            [work.left, work.top, work_w, work_h],
+            Some(zero_proxy.0),
+        );
+        // SAFETY: sets uniform translucent alpha on our private-desktop fixture.
+        unsafe {
+            SetLayeredWindowAttributes(sys_dimmer.0, COLORREF(0x00FF_FFFF), 0x72, LWA_ALPHA)
+                .unwrap();
+        }
+        let firewall_dialog = create_rect(
+            WS_EX_APPWINDOW,
+            WS_POPUP | WS_VISIBLE,
+            [work.left + 80, work.top + 80, 450, 417],
+            Some(sys_dimmer.0),
+        );
+
+        // 2. Shell_Dimming_Window_Prop dimmer owning a frameless popup without WS_EX_APPWINDOW.
+        let prop_dimmer = create_rect(
+            WS_EX_LAYERED,
+            WS_POPUP | WS_VISIBLE,
+            [work.left + 10, work.top + 10, 300, 200],
+            None,
+        );
+        // SAFETY: sets property only on our private-desktop test fixture.
+        unsafe {
+            SetPropW(
+                prop_dimmer.0,
+                w!("Shell_Dimming_Window_Prop"),
+                Some(HANDLE(std::ptr::dangling_mut())),
+            )
+            .unwrap();
+        }
+        let frameless_dialog = create_rect(
+            WINDOW_EX_STYLE(0),
+            WS_POPUP | WS_VISIBLE,
+            [work.left + 120, work.top + 120, 360, 260],
+            Some(prop_dimmer.0),
+        );
+
+        // 3. Two-hop RealApp -> Dimmer -> ModalDialog (must bypass dimmer and attach
+        //    modal directly to RealApp without admitting dimmer into the family).
+        let app_root = create_rect(
+            WINDOW_EX_STYLE(0),
+            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+            [work.left + 20, work.top + 20, 640, 480],
+            None,
+        );
+        let owned_dimmer = create_rect(
+            WS_EX_LAYERED,
+            WS_POPUP | WS_VISIBLE,
+            [work.left, work.top, work_w, work_h],
+            Some(app_root.0),
+        );
+        // SAFETY: sets uniform translucent alpha on our private-desktop fixture.
+        unsafe {
+            SetLayeredWindowAttributes(owned_dimmer.0, COLORREF(0), 0x60, LWA_ALPHA).unwrap();
+        }
+        let owned_modal = create_rect(
+            WINDOW_EX_STYLE(0),
+            WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+            [work.left + 100, work.top + 100, 320, 220],
+            Some(owned_dimmer.0),
+        );
+
+        // 4. Legitimate non-dimmer layered windows that must NOT be classified as backdrops:
+        //    (a) small fading-in layered popup at alpha=0 (must never strand fade-in flyouts),
+        //    (b) monitor-covering opaque LWA_ALPHA=255 popup,
+        //    (c) monitor-covering chroma-key LWA_ALPHA | LWA_COLORKEY HUD,
+        //    (d) monitor-covering translucent framed app window.
+        let small_fade_in = create_rect(
+            WS_EX_LAYERED,
+            WS_POPUP | WS_VISIBLE,
+            [work.left + 40, work.top + 40, 280, 180],
+            None,
+        );
+        let full_opaque = create_rect(
+            WS_EX_LAYERED,
+            WS_POPUP | WS_VISIBLE,
+            [work.left, work.top, work_w, work_h],
+            None,
+        );
+        let full_colorkey = create_rect(
+            WS_EX_LAYERED,
+            WS_POPUP | WS_VISIBLE,
+            [work.left, work.top, work_w, work_h],
+            None,
+        );
+        let translucent_framed = create_rect(
+            WS_EX_LAYERED,
+            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+            [work.left, work.top, work_w, work_h],
+            None,
+        );
+        // SAFETY: sets layered attributes on our private-desktop fixtures.
+        unsafe {
+            SetLayeredWindowAttributes(small_fade_in.0, COLORREF(0), 0, LWA_ALPHA).unwrap();
+            SetLayeredWindowAttributes(full_opaque.0, COLORREF(0), 255, LWA_ALPHA).unwrap();
+            SetLayeredWindowAttributes(
+                full_colorkey.0,
+                COLORREF(0x00FF_00FF),
+                128,
+                LWA_ALPHA | LWA_COLORKEY,
+            )
+            .unwrap();
+            SetLayeredWindowAttributes(translucent_framed.0, COLORREF(0), 200, LWA_ALPHA).unwrap();
+        }
+
+        let tracker = WindowTracker::new().unwrap();
+        let (snapshot, _) = observed(&tracker);
+        let grant = eligible(&tracker, &snapshot, |_| false).unwrap();
+
+        let id_of = |hwnd: HWND| selected(&snapshot, hwnd).target.id().value();
+        let sys_dim_id = id_of(sys_dimmer.0);
+        let fw_id = id_of(firewall_dialog.0);
+        let prop_dim_id = id_of(prop_dimmer.0);
+        let frameless_id = id_of(frameless_dialog.0);
+        let app_id = id_of(app_root.0);
+        let owned_dim_id = id_of(owned_dimmer.0);
+        let modal_id = id_of(owned_modal.0);
+
+        // Positive checks: all three dimmers excluded from roots AND owned.
+        for dim_hwnd in [sys_dimmer.0, prop_dimmer.0, owned_dimmer.0] {
+            let w = selected(&snapshot, dim_hwnd);
+            let id = w.target.id().value();
+            assert!(is_dimmer_or_dismiss_backdrop(w));
+            assert!(!grant.roots.contains(&id));
+            assert!(!grant.owned.contains(&id));
+            assert!(!grant.overlays.contains(&id));
+        }
+
+        // Negative checks: legitimate layered windows stay non-backdrop.
+        for legit_hwnd in [
+            small_fade_in.0,
+            full_opaque.0,
+            full_colorkey.0,
+            translucent_framed.0,
+        ] {
+            assert!(
+                !is_dimmer_or_dismiss_backdrop(selected(&snapshot, legit_hwnd)),
+                "legitimate layered window must not be misclassified as dimmer backdrop"
+            );
+        }
+
+        // Unwrapped Firewall dialog promotes to ordinary independent root.
+        assert!(grant.roots.contains(&fw_id));
+        assert!(!grant.overlays.contains(&fw_id));
+
+        // Unwrapped owned modal stays owned (by app_root), NOT root.
+        assert!(grant.roots.contains(&app_id));
+        assert!(!grant.roots.contains(&modal_id));
+        assert!(grant.owned.contains(&modal_id));
+
+        // Catalog observation in desktop mode verifies exact family topology.
+        let mut catalog = crate::family::Catalog::default();
+        let obs = catalog
+            .observe(snapshot, Some(&grant), &HashSet::new())
+            .unwrap();
+        catalog.apply(obs);
+
+        assert!(!catalog.members.contains_key(&sys_dim_id));
+        assert!(!catalog.members.contains_key(&prop_dim_id));
+        assert!(!catalog.members.contains_key(&owned_dim_id));
+
+        assert_eq!(
+            catalog.members[&fw_id].role,
+            anyremote_session::WindowRole::Independent
+        );
+        assert_eq!(catalog.members[&fw_id].parent, None);
+        assert_eq!(catalog.family(fw_id).unwrap().len(), 1);
+
+        assert_eq!(
+            catalog.members[&modal_id].role,
+            anyremote_session::WindowRole::Owned
+        );
+        assert_eq!(catalog.members[&modal_id].parent, Some(app_id));
+        let app_family: HashSet<u64> = catalog
+            .family(app_id)
+            .unwrap()
+            .into_iter()
+            .map(|m| m.target.id().value())
+            .collect();
+        assert!(app_family.contains(&app_id));
+        assert!(app_family.contains(&modal_id));
+        assert!(!app_family.contains(&owned_dim_id));
+
+        // When no visible ordinary root shares the thread, a frameless dialog
+        // behind a Shell_Dimming_Window_Prop dimmer promotes to a standalone
+        // floating overlay rather than being orphaned.
+        // SAFETY: hides the sibling ordinary fixtures on this private test desktop.
+        unsafe {
+            let _ = ShowWindow(firewall_dialog.0, SW_HIDE);
+            let _ = ShowWindow(app_root.0, SW_HIDE);
+            let _ = ShowWindow(owned_modal.0, SW_HIDE);
+            let _ = ShowWindow(small_fade_in.0, SW_HIDE);
+            let _ = ShowWindow(full_opaque.0, SW_HIDE);
+            let _ = ShowWindow(full_colorkey.0, SW_HIDE);
+            let _ = ShowWindow(translucent_framed.0, SW_HIDE);
+        }
+        let (solo_snapshot, _) = observed(&tracker);
+        let solo_grant = eligible(&tracker, &solo_snapshot, |_| false).unwrap();
+        assert!(!solo_grant.roots.contains(&prop_dim_id));
+        assert!(solo_grant.roots.contains(&frameless_id));
+        assert!(solo_grant.overlays.contains(&frameless_id));
+
+        // Clean up the custom window property before Fixture drops.
+        // SAFETY: removes only the test property we set on our private fixture.
+        unsafe {
+            let _ = RemovePropW(prop_dimmer.0, w!("Shell_Dimming_Window_Prop"));
+        }
     });
 }

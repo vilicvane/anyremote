@@ -534,7 +534,11 @@ impl Host {
         tauri::async_runtime::spawn(async move {
             let host = app.state::<Self>();
             loop {
-                let _ = host.read_remote_asset(&key.0, key.1).await;
+                if let Ok(asset @ anyremote_session::WindowAsset::Icon(_)) =
+                    host.read_remote_asset(&key.0, key.1).await
+                {
+                    crate::shell::seed_remote_preview_asset(&app, key.0.clone(), asset);
+                }
                 let mapped = host
                     .directory
                     .lock()

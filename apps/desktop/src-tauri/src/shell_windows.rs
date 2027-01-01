@@ -12,8 +12,8 @@ use windows::{
                 RemoveWindowSubclass, SetWindowSubclass,
             },
             WindowsAndMessaging::{
-                CreateIcon, DestroyIcon, HICON, ICON_BIG, ICON_SMALL, SM_CXSMICON, SendMessageW,
-                WM_NCDESTROY, WM_SETICON,
+                CopyIcon, CreateIcon, DestroyIcon, HICON, ICON_BIG, ICON_SMALL, SM_CXSMICON,
+                SendMessageW, WM_NCDESTROY, WM_SETICON,
             },
         },
     },
@@ -131,23 +131,39 @@ impl Icon {
         }
     }
 
-    /// Forces `DefWindowProcW` to observe a real handle transition (`0 -> HICON`)
-    /// so Windows posts `HSHELL_REDRAW` to Explorer after `ITaskbarList::AddTab`
-    /// even when the icon was already pre-seeded before registration.
-    pub(super) fn reapply_on(&self, hwnd: HWND) {
-        for size in [ICON_SMALL, ICON_BIG] {
-            // SAFETY: caller owns a live HWND on this thread; 0 clears the slot
-            // immediately before `set_on` restores the retained handles.
-            unsafe {
-                SendMessageW(
-                    hwnd,
-                    WM_SETICON,
-                    Some(WPARAM(size as usize)),
-                    Some(LPARAM(0)),
-                );
+    /// Rotates the retained `HICON` handles via `CopyIcon` so `DefWindowProcW`
+    /// observes a real `old_hicon -> new_hicon` transition and posts
+    /// `HSHELL_REDRAW` to Explorer after `ITaskbarList::AddTab`, without ever
+    /// writing a `NULL` handle into the window's icon slots (which would race
+    /// cross-process `WM_GETICON` queries from `Taskbar.View.dll`).
+    pub(super) fn rotate_on(&mut self, hwnd: HWND) {
+        // SAFETY: `self.big` and `self.small` are live owned HICONs.
+        let duplicated = unsafe {
+            CopyIcon(self.big).and_then(|big| {
+                let small = match self.small {
+                    Some(handle) => match CopyIcon(handle) {
+                        Ok(copy) => Some(copy),
+                        Err(error) => {
+                            let _ = DestroyIcon(big);
+                            return Err(error);
+                        }
+                    },
+                    None => None,
+                };
+                Ok(Self { big, small })
+            })
+        };
+        match duplicated {
+            Ok(fresh) => {
+                fresh.set_on(hwnd);
+                // Previous handles are destroyed only after both WM_SETICON
+                // calls have replaced the window's icon slots.
+                *self = fresh;
+            }
+            Err(_) => {
+                self.set_on(hwnd);
             }
         }
-        self.set_on(hwnd);
     }
 
     pub(super) fn from_image(image: &tauri::image::Image<'_>) -> Result<Self> {
@@ -443,6 +459,51 @@ mod tests {
                 );
             }
             CoUninitialize();
+        }
+    }
+
+    #[test]
+    fn icon_rotate_on_swaps_to_distinct_non_null_handles() {
+        use windows::Win32::UI::WindowsAndMessaging::WM_GETICON;
+
+        let big_rgba = [10u8, 20, 30, 255].repeat(4);
+        let small_rgba = [40u8, 50, 60, 255].repeat(4);
+        let big = tauri::image::Image::new(&big_rgba, 2, 2);
+        let small = tauri::image::Image::new(&small_rgba, 2, 2);
+        let mut icon = Icon::from_pair(&big, &small).unwrap();
+        // SAFETY: hidden window created and destroyed exclusively on this test thread.
+        unsafe {
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("STATIC"),
+                w!("AnyRemote icon rotation test"),
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                64,
+                64,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            icon.set_on(hwnd);
+            let old_big = SendMessageW(hwnd, WM_GETICON, Some(WPARAM(ICON_BIG as usize)), None).0;
+            let old_small =
+                SendMessageW(hwnd, WM_GETICON, Some(WPARAM(ICON_SMALL as usize)), None).0;
+            assert_ne!(old_big, 0);
+            assert_ne!(old_small, 0);
+
+            icon.rotate_on(hwnd);
+            let new_big = SendMessageW(hwnd, WM_GETICON, Some(WPARAM(ICON_BIG as usize)), None).0;
+            let new_small =
+                SendMessageW(hwnd, WM_GETICON, Some(WPARAM(ICON_SMALL as usize)), None).0;
+            assert_ne!(new_big, 0);
+            assert_ne!(new_small, 0);
+            assert_ne!(new_big, old_big);
+            assert_ne!(new_small, old_small);
+            DestroyWindow(hwnd).unwrap();
         }
     }
 }

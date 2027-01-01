@@ -6,13 +6,23 @@ use std::{
     hash::{Hash, Hasher},
     time::{Duration, Instant},
 };
-use tauri::{AppHandle, image::Image};
+use tauri::{AppHandle, Emitter, image::Image};
 use tokio::sync::Semaphore;
 
 const MAX_CACHED_WINDOWS: usize = 128;
 const THUMBNAIL_FRESHNESS: Duration = Duration::from_secs(3);
 const THUMBNAIL_RETRY_COOLDOWN: Duration = Duration::from_secs(2);
 const ICON_RETRY_COOLDOWN: Duration = Duration::from_secs(2);
+/// Bounded multi-stage retry backoff when an unmapped preview card has no real
+/// icon yet (e.g. host startup icon races, busy asset workers, or late
+/// `PKEY_AppUserModel_RelaunchIconResource` updates that do not emit
+/// `HSHELL_REDRAW`). Zero standing timers remain once resolved or exhausted.
+const ICON_RETRY_STAGES: [Duration; 4] = [
+    Duration::from_millis(400),
+    Duration::from_millis(1_000),
+    Duration::from_millis(2_500),
+    Duration::from_millis(5_000),
+];
 
 #[derive(Clone)]
 pub(super) struct Reader {
@@ -30,7 +40,7 @@ impl Reader {
     }
 }
 
-#[derive(Default, Copy, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]
 enum Demand {
     #[default]
     Idle,
@@ -234,8 +244,13 @@ fn should_refresh_thumbnail(
     true
 }
 
-fn should_request_icon(state: Demand, last_failure: Option<Instant>, now: Instant) -> bool {
-    if state != Demand::Idle {
+fn should_request_icon(
+    state: Demand,
+    retry_armed: bool,
+    last_failure: Option<Instant>,
+    now: Instant,
+) -> bool {
+    if state != Demand::Idle || retry_armed {
         return false;
     }
     if let Some(failed_at) = last_failure
@@ -246,18 +261,110 @@ fn should_request_icon(state: Demand, last_failure: Option<Instant>, now: Instan
     true
 }
 
+#[derive(Default)]
+struct IconState {
+    demand: Demand,
+    last_failure: Option<Instant>,
+    retry_stage: u8,
+    retry_armed: bool,
+    retry_generation: u64,
+}
+
+impl IconState {
+    fn can_request(&self, now: Instant) -> bool {
+        should_request_icon(self.demand, self.retry_armed, self.last_failure, now)
+    }
+
+    fn cancel_retry(&mut self) {
+        self.retry_generation = self.retry_generation.wrapping_add(1);
+        self.retry_armed = false;
+        self.retry_stage = 0;
+    }
+
+    fn on_changed(&mut self) -> bool {
+        self.cancel_retry();
+        self.last_failure = None;
+        match self.demand {
+            Demand::Pending | Demand::Invalidated => {
+                self.demand = Demand::Invalidated;
+                false
+            }
+            Demand::Known | Demand::Idle => {
+                self.demand = Demand::Idle;
+                true
+            }
+            Demand::BeforeAdmission => false,
+        }
+    }
+
+    fn take_invalidated_for_retry(&mut self) -> bool {
+        if self.demand == Demand::Invalidated {
+            self.demand = Demand::Idle;
+            self.last_failure = None;
+            self.retry_armed = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn on_seeded(&mut self) {
+        self.cancel_retry();
+        self.last_failure = None;
+        if self.demand != Demand::Invalidated {
+            self.demand = Demand::Known;
+        }
+    }
+
+    fn on_installed(&mut self) -> bool {
+        let recovered_after_retry = self.retry_stage > 0 || self.last_failure.is_some();
+        self.cancel_retry();
+        self.last_failure = None;
+        self.demand = Demand::Known;
+        recovered_after_retry
+    }
+
+    fn on_failed(&mut self, now: Instant, has_installed_icon: bool) -> Option<(u64, Duration)> {
+        if self.demand == Demand::Known && has_installed_icon {
+            return None;
+        }
+        self.demand = Demand::Idle;
+        self.last_failure = Some(now);
+        if has_installed_icon {
+            return None;
+        }
+        let delay = ICON_RETRY_STAGES.get(self.retry_stage as usize).copied()?;
+        self.retry_stage = self.retry_stage.saturating_add(1);
+        self.retry_armed = true;
+        self.retry_generation = self.retry_generation.wrapping_add(1);
+        Some((self.retry_generation, delay))
+    }
+
+    fn on_retry_fired(&mut self, generation: u64, has_installed_icon: bool) -> bool {
+        if !self.retry_armed
+            || self.retry_generation != generation
+            || has_installed_icon
+            || self.demand != Demand::Idle
+        {
+            return false;
+        }
+        self.retry_armed = false;
+        self.last_failure = None;
+        true
+    }
+}
+
 fn should_notify_dwm_thumbnail(unchanged: bool, delivered_thumbnail: bool) -> bool {
     !unchanged || !delivered_thumbnail
 }
 
 pub(super) struct RemoteArtwork {
     reader: Reader,
-    icon: Cell<Demand>,
+    icon: RefCell<IconState>,
     thumb: Cell<Demand>,
     progress: Cell<Demand>,
     delivered_thumbnail: Cell<bool>,
     last_thumb_failure: Cell<Option<Instant>>,
-    last_icon_failure: Cell<Option<Instant>>,
     icon_image: RefCell<Option<Rc<Image<'static>>>>,
     installed: RefCell<Option<Icon>>,
     thumbnail: RefCell<Option<Rc<Thumbnail>>>,
@@ -267,12 +374,11 @@ impl RemoteArtwork {
     pub(super) fn new(reader: Reader) -> Self {
         Self {
             reader,
-            icon: Default::default(),
+            icon: RefCell::default(),
             thumb: Default::default(),
             progress: Default::default(),
             delivered_thumbnail: Cell::new(false),
             last_thumb_failure: Cell::new(None),
-            last_icon_failure: Cell::new(None),
             icon_image: Default::default(),
             installed: Default::default(),
             thumbnail: Default::default(),
@@ -288,8 +394,8 @@ impl RemoteArtwork {
     }
 
     pub(super) fn reapply_installed_icon(&self, hwnd: HWND) {
-        if let Some(icon) = self.installed.borrow().as_ref() {
-            icon.reapply_on(hwnd);
+        if let Some(icon) = self.installed.borrow_mut().as_mut() {
+            icon.rotate_on(hwnd);
         }
     }
 
@@ -308,9 +414,10 @@ impl RemoteArtwork {
         let Some(cached) = ARTWORK_CACHE.with_borrow_mut(|cache| cache.get(window_id)) else {
             return;
         };
-        if let Some(icon_img) = cached.icon {
-            self.install_icon_image(hwnd, icon_img);
-            self.icon.set(Demand::Known);
+        if let Some(icon_img) = cached.icon
+            && self.install_icon_image(hwnd, icon_img)
+        {
+            self.icon.borrow_mut().on_seeded();
         }
         if let Some(thumb) = cached.thumbnail {
             self.thumbnail.replace(Some(thumb));
@@ -362,7 +469,7 @@ impl RemoteArtwork {
 
     fn demand(&self, kind: WindowAssetKind) -> Option<&Cell<Demand>> {
         match kind {
-            WindowAssetKind::Icon => Some(&self.icon),
+            WindowAssetKind::Icon => None,
             WindowAssetKind::Thumbnail => Some(&self.thumb),
             WindowAssetKind::TaskbarProgress => Some(&self.progress),
         }
@@ -371,8 +478,13 @@ impl RemoteArtwork {
     /// Explorer can synchronously ask for artwork while registering the tab.
     /// Only issue the deferred reads once the proxy is clickable and searchable.
     pub(super) fn admitted(&self, target: &Target) {
+        {
+            let mut icon = self.icon.borrow_mut();
+            if icon.demand == Demand::BeforeAdmission {
+                icon.demand = Demand::Idle;
+            }
+        }
         for (state, kind) in [
-            (&self.icon, WindowAssetKind::Icon),
             (&self.thumb, WindowAssetKind::Thumbnail),
             (&self.progress, WindowAssetKind::TaskbarProgress),
         ] {
@@ -386,6 +498,12 @@ impl RemoteArtwork {
         // taskbar anchor before the user hovers the thumbnail strip.
         self.request(target, WindowAssetKind::Icon);
         self.request(target, WindowAssetKind::TaskbarProgress);
+        // If the taskbar flyout was already open during `AddTab`/`flush_shell()`,
+        // DWM may have delivered `WM_DWMSENDICONICTHUMBNAIL` while `target.alive`
+        // was still false; kick off thumbnail capture immediately on admission.
+        if target.preview_requested.get() {
+            self.request_thumbnail_for_hover(target);
+        }
     }
 
     /// Cache-first stale-while-revalidate thumbnail refresh on taskbar hover:
@@ -408,21 +526,29 @@ impl RemoteArtwork {
     }
 
     pub(super) fn request(&self, target: &Target, kind: WindowAssetKind) {
-        let Some(state) = self.demand(kind) else {
-            return;
-        };
         if kind == WindowAssetKind::Icon {
-            if !should_request_icon(state.get(), self.last_icon_failure.get(), Instant::now()) {
+            let mut icon = self.icon.borrow_mut();
+            if !icon.can_request(Instant::now()) {
                 return;
             }
-        } else if state.get() != Demand::Idle {
-            return;
+            if !target.alive.load(Ordering::Acquire) {
+                icon.demand = Demand::BeforeAdmission;
+                return;
+            }
+            icon.demand = Demand::Pending;
+        } else {
+            let Some(state) = self.demand(kind) else {
+                return;
+            };
+            if state.get() != Demand::Idle {
+                return;
+            }
+            if !target.alive.load(Ordering::Acquire) {
+                state.set(Demand::BeforeAdmission);
+                return;
+            }
+            state.set(Demand::Pending);
         }
-        if !target.alive.load(Ordering::Acquire) {
-            state.set(Demand::BeforeAdmission);
-            return;
-        }
-        state.set(Demand::Pending);
         let reader = self.reader.clone();
         let key = target.window_id.clone();
         let alive = target.alive.clone();
@@ -461,7 +587,45 @@ impl RemoteArtwork {
         });
     }
 
+    fn spawn_icon_retry(&self, target: &Target, generation: u64, delay: Duration) {
+        let app = self.reader.app.clone();
+        let key = target.window_id.clone();
+        let alive = target.alive.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(delay).await;
+            if !alive.load(Ordering::Acquire) {
+                return;
+            }
+            let handle = app.clone();
+            let _ = app.run_on_main_thread(move || {
+                let Some((_backend_id, _hwnd, target)) = lookup(&handle, &key) else {
+                    return;
+                };
+                if !target.alive.load(Ordering::Acquire) {
+                    return;
+                }
+                let Some(remote) = &target.remote else {
+                    return;
+                };
+                let should_fire = remote
+                    .icon
+                    .borrow_mut()
+                    .on_retry_fired(generation, remote.has_icon());
+                if should_fire {
+                    remote.request(&target, WindowAssetKind::Icon);
+                }
+            });
+        });
+    }
+
     fn changed(&self, hwnd: HWND, target: &Target, kind: WindowAssetKind) {
+        if kind == WindowAssetKind::Icon {
+            let should_request = self.icon.borrow_mut().on_changed();
+            if should_request {
+                self.request(target, kind);
+            }
+            return;
+        }
         let Some(state) = self.demand(kind) else {
             return;
         };
@@ -469,10 +633,7 @@ impl RemoteArtwork {
             Demand::Pending | Demand::Invalidated => state.set(Demand::Invalidated),
             Demand::Known => {
                 state.set(Demand::Idle);
-                if matches!(
-                    kind,
-                    WindowAssetKind::Icon | WindowAssetKind::TaskbarProgress
-                ) {
+                if kind == WindowAssetKind::TaskbarProgress {
                     self.request(target, kind);
                 } else {
                     // Retain the last frame until DWM actually asks again.
@@ -517,6 +678,85 @@ impl RemoteArtwork {
         result: std::result::Result<WindowAsset, String>,
         prepared: Option<PreparedAsset>,
     ) {
+        if kind == WindowAssetKind::Icon {
+            if self.icon.borrow_mut().take_invalidated_for_retry() {
+                self.request(target, kind);
+                return;
+            }
+            let Ok(asset) = result else {
+                let retry = self
+                    .icon
+                    .borrow_mut()
+                    .on_failed(Instant::now(), self.has_icon());
+                if let Some((generation, delay)) = retry {
+                    self.spawn_icon_retry(target, generation, delay);
+                }
+                return;
+            };
+            if asset.kind() != kind {
+                self.icon.borrow_mut().demand = Demand::Idle;
+                return;
+            }
+            let invalidate_bitmap = match asset {
+                WindowAsset::Icon(_) => {
+                    let Some(PreparedAsset::Icon(source)) = prepared else {
+                        let retry = self
+                            .icon
+                            .borrow_mut()
+                            .on_failed(Instant::now(), self.has_icon());
+                        if let Some((generation, delay)) = retry {
+                            self.spawn_icon_retry(target, generation, delay);
+                        }
+                        return;
+                    };
+                    if !self.install_icon_image(hwnd, source) {
+                        let retry = self
+                            .icon
+                            .borrow_mut()
+                            .on_failed(Instant::now(), self.has_icon());
+                        if let Some((generation, delay)) = retry {
+                            self.spawn_icon_retry(target, generation, delay);
+                        }
+                        return;
+                    }
+                    let recovered_after_retry = self.icon.borrow_mut().on_installed();
+                    if recovered_after_retry {
+                        // Notify the Launcher UI so any earlier `unavailable`
+                        // row icon upgrades once our bounded retry succeeds.
+                        let _ = self.reader.app.emit_to(
+                            "main",
+                            "window-asset-changed",
+                            (&target.window_id, WindowAssetKind::Icon),
+                        );
+                    }
+                    // If Explorer has not yet requested a preview bitmap, updating
+                    // WM_SETICON is sufficient without triggering a DWM invalidation
+                    // storm across newly registered tabs.
+                    target.preview_requested.get() && self.thumbnail.borrow().is_none()
+                }
+                WindowAsset::Unavailable(WindowAssetKind::Icon) => {
+                    // Keep any previously known icon across transient mode switches
+                    // and schedule bounded multi-stage retries while still missing.
+                    let has_icon = self.has_icon();
+                    if !has_icon {
+                        target.icon.set_on(hwnd);
+                    }
+                    let retry = self.icon.borrow_mut().on_failed(Instant::now(), has_icon);
+                    if let Some((generation, delay)) = retry {
+                        self.spawn_icon_retry(target, generation, delay);
+                    }
+                    target.preview_requested.get() && self.thumbnail.borrow().is_none()
+                }
+                _ => return,
+            };
+            if invalidate_bitmap {
+                // SAFETY: the current UI-thread group still owns this proxy HWND.
+                if let Err(error) = unsafe { DwmInvalidateIconicBitmaps(hwnd) } {
+                    diagnostic!("Cannot refresh taskbar thumbnail: {error}");
+                }
+            }
+            return;
+        }
         let Some(state) = self.demand(kind) else {
             return;
         };
@@ -528,8 +768,6 @@ impl RemoteArtwork {
         let Ok(asset) = result else {
             if kind == WindowAssetKind::Thumbnail {
                 self.last_thumb_failure.set(Some(Instant::now()));
-            } else if kind == WindowAssetKind::Icon {
-                self.last_icon_failure.set(Some(Instant::now()));
             }
             // A later DWM request may retry a transient read failure while
             // keeping any previously cached artwork intact.
@@ -540,7 +778,7 @@ impl RemoteArtwork {
             state.set(Demand::Idle);
             return;
         }
-        let invalidate_bitmap = match asset {
+        match asset {
             WindowAsset::Thumbnail(_) => {
                 let Some(PreparedAsset::Thumbnail(thumb)) = prepared else {
                     self.last_thumb_failure.set(Some(Instant::now()));
@@ -548,7 +786,6 @@ impl RemoteArtwork {
                     return;
                 };
                 self.apply_prepared_thumbnail(hwnd, thumb, true);
-                return;
             }
             WindowAsset::Unavailable(WindowAssetKind::Thumbnail) => {
                 // Keep any previously cached thumbnail (e.g., when a window is
@@ -556,35 +793,6 @@ impl RemoteArtwork {
                 // instead of permanently latching Demand::Known with a blank tab.
                 self.last_thumb_failure.set(Some(Instant::now()));
                 state.set(Demand::Idle);
-                return;
-            }
-            WindowAsset::Icon(_) => {
-                let Some(PreparedAsset::Icon(source)) = prepared else {
-                    self.last_icon_failure.set(Some(Instant::now()));
-                    state.set(Demand::Idle);
-                    return;
-                };
-                if !self.install_icon_image(hwnd, source) {
-                    self.last_icon_failure.set(Some(Instant::now()));
-                    state.set(Demand::Idle);
-                    return;
-                }
-                self.last_icon_failure.set(None);
-                state.set(Demand::Known);
-                // If Explorer has not yet requested a preview bitmap, updating
-                // WM_SETICON is sufficient without triggering a DWM invalidation
-                // storm across newly registered tabs.
-                target.preview_requested.get() && self.thumbnail.borrow().is_none()
-            }
-            WindowAsset::Unavailable(WindowAssetKind::Icon) => {
-                // Keep any previously known icon across transient mode switches
-                // and allow hover/WM_GETICON retries after a short cooldown.
-                self.last_icon_failure.set(Some(Instant::now()));
-                if self.installed.borrow().is_none() {
-                    target.icon.set_on(hwnd);
-                }
-                state.set(Demand::Idle);
-                target.preview_requested.get() && self.thumbnail.borrow().is_none()
             }
             WindowAsset::TaskbarProgress(progress) => {
                 state.set(Demand::Known);
@@ -594,7 +802,6 @@ impl RemoteArtwork {
                     Some(hwnd),
                     Some(progress),
                 );
-                false
             }
             WindowAsset::Unavailable(WindowAssetKind::TaskbarProgress) => {
                 state.set(Demand::Known);
@@ -604,14 +811,8 @@ impl RemoteArtwork {
                     Some(hwnd),
                     None,
                 );
-                false
             }
-        };
-        if invalidate_bitmap {
-            // SAFETY: the current UI-thread group still owns this proxy HWND.
-            if let Err(error) = unsafe { DwmInvalidateIconicBitmaps(hwnd) } {
-                diagnostic!("Cannot refresh taskbar thumbnail: {error}");
-            }
+            WindowAsset::Icon(_) | WindowAsset::Unavailable(WindowAssetKind::Icon) => {}
         }
     }
 }
@@ -670,7 +871,7 @@ pub(in crate::shell) fn seed_asset(app: &AppHandle, key: String, asset: WindowAs
             }
             Some(PreparedAsset::Icon(image)) => {
                 if remote.install_icon_image(hwnd, image) {
-                    remote.icon.set(Demand::Known);
+                    remote.icon.borrow_mut().on_seeded();
                     if target.preview_requested.get() && remote.thumbnail.borrow().is_none() {
                         // SAFETY: hwnd is a live UI-thread proxy looked up above.
                         let _ = unsafe { DwmInvalidateIconicBitmaps(hwnd) };
@@ -822,18 +1023,101 @@ mod tests {
     #[test]
     fn icon_unavailable_retries_after_cooldown_without_duplicating_in_flight() {
         let t0 = Instant::now();
-        assert!(should_request_icon(Demand::Idle, None, t0));
-        assert!(!should_request_icon(Demand::Pending, None, t0));
-        assert!(!should_request_icon(Demand::Known, None, t0));
+        assert!(should_request_icon(Demand::Idle, false, None, t0));
+        assert!(!should_request_icon(Demand::Idle, true, None, t0));
+        assert!(!should_request_icon(Demand::Pending, false, None, t0));
+        assert!(!should_request_icon(Demand::Known, false, None, t0));
         assert!(!should_request_icon(
             Demand::Idle,
+            false,
             Some(t0),
             t0 + Duration::from_millis(500)
         ));
         assert!(should_request_icon(
             Demand::Idle,
+            false,
             Some(t0),
             t0 + ICON_RETRY_COOLDOWN + Duration::from_millis(1)
         ));
+    }
+
+    #[test]
+    fn icon_invalidation_recovers_after_raced_error_and_clears_cooldown() {
+        let t0 = Instant::now();
+        let mut icon = IconState {
+            demand: Demand::Pending,
+            ..Default::default()
+        };
+        // Case 1: WindowAssetChanged(Icon) dropped the in-flight PendingAsset
+        // so `completed(Err)` landed on the main thread BEFORE `changed(Icon)`.
+        let retry = icon.on_failed(t0, false).expect("first retry stage armed");
+        assert_eq!(icon.demand, Demand::Idle);
+        assert_eq!(retry.1, ICON_RETRY_STAGES[0]);
+        assert!(!icon.can_request(t0));
+
+        // Now `changed(Icon)` arrives: must cancel retry, clear cooldown, and
+        // immediately request the updated icon even from Demand::Idle.
+        assert!(icon.on_changed());
+        assert_eq!(icon.demand, Demand::Idle);
+        assert!(!icon.retry_armed);
+        assert!(icon.can_request(t0));
+
+        // Case 2: `changed(Icon)` arrives while Pending -> Demand::Invalidated,
+        // and the prior read had recorded a recent failure before invalidation.
+        icon.demand = Demand::Pending;
+        icon.last_failure = Some(t0);
+        assert!(!icon.on_changed());
+        assert_eq!(icon.demand, Demand::Invalidated);
+        assert!(icon.take_invalidated_for_retry());
+        assert_eq!(icon.demand, Demand::Idle);
+        assert!(icon.can_request(t0));
+    }
+
+    #[test]
+    fn icon_retry_backoff_is_bounded_self_cancelling_and_preserves_known_or_invalidated() {
+        let t0 = Instant::now();
+        let mut icon = IconState {
+            demand: Demand::Pending,
+            ..Default::default()
+        };
+        // Bounded 4-stage backoff when missing an installed icon.
+        for (stage, expected_delay) in ICON_RETRY_STAGES.iter().enumerate() {
+            let (generation, delay) = icon.on_failed(t0, false).expect("retry stage");
+            assert_eq!(delay, *expected_delay);
+            assert!(icon.retry_armed);
+            assert!(!icon.can_request(t0 + ICON_RETRY_COOLDOWN + Duration::from_secs(1)));
+            // Stale generation cannot fire.
+            assert!(!icon.on_retry_fired(generation.wrapping_sub(1), false));
+            // Matching generation fires once and clears cooldown for immediate fetch.
+            assert!(icon.on_retry_fired(generation, false));
+            assert!(!icon.on_retry_fired(generation, false));
+            assert!(icon.can_request(t0));
+            icon.demand = Demand::Pending;
+            assert_eq!(icon.retry_stage as usize, stage + 1);
+        }
+        // Exhausting all 4 stages stops scheduling further timers.
+        assert!(icon.on_failed(t0, false).is_none());
+        assert!(!icon.retry_armed);
+
+        // Installing after retries reports recovery and resets retry budget.
+        assert!(icon.on_installed());
+        assert_eq!(icon.demand, Demand::Known);
+        assert_eq!(icon.retry_stage, 0);
+        assert!(!icon.retry_armed);
+
+        // A late `Err`/`Unavailable` after `Known` never clobbers an installed icon.
+        assert!(icon.on_failed(t0, true).is_none());
+        assert_eq!(icon.demand, Demand::Known);
+        assert!(icon.last_failure.is_none());
+
+        // `seed_asset` while `Invalidated` cancels pending retries/cooldowns
+        // without erasing `Demand::Invalidated`.
+        icon.demand = Demand::Pending;
+        let _ = icon.on_failed(t0, false);
+        icon.demand = Demand::Invalidated;
+        icon.on_seeded();
+        assert_eq!(icon.demand, Demand::Invalidated);
+        assert!(!icon.retry_armed);
+        assert!(icon.last_failure.is_none());
     }
 }

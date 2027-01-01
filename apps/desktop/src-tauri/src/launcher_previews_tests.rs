@@ -532,6 +532,7 @@ fn hidden_previews_route_activation_ignore_close_and_follow_parent_lifetime() {
 #[derive(Default)]
 struct TestTabs {
     attempted: Cell<usize>,
+    flushes: Cell<usize>,
     flushes_with_live_removed: Cell<usize>,
     capacity: Cell<Option<usize>>,
     // A transient add failure on a specific index.
@@ -575,6 +576,7 @@ impl Tabs for TestTabs {
         self.registered.borrow_mut().retain(|old| *old != hwnd);
     }
     fn flush_shell(&self) {
+        self.flushes.set(self.flushes.get() + 1);
         let last = self.last_removed.get();
         // SAFETY: verify flush_shell drains Explorer BEFORE DestroyWindow runs.
         if !last.is_invalid() && unsafe { IsWindow(Some(last)).as_bool() } {
@@ -1190,4 +1192,108 @@ fn preview_removal_pulses_anchor_only_when_unmapped_window_leaves_online_windowe
     ));
     // No removals -> do NOT pulse.
     assert!(!should_pulse_on_preview_removal(true, &[], &mapped));
+}
+
+#[test]
+fn cold_proxy_additions_flush_shell_before_admission() {
+    let _apartment = Apartment::new();
+    let mut parent = HiddenWindow::new();
+    artwork::clear_cache();
+
+    let callbacks = PreviewCallbacks {
+        activate: Rc::new(|_, _| {}),
+        close: Rc::new(|_, _| {}),
+    };
+    let aumid = remote_anchor_id("cold-flush-test");
+    let make = |id: &str, title: &str| Entry {
+        window_id: id.into(),
+        title: title.into(),
+        application_id: "code".into(),
+        aspect_size: None,
+    };
+    install_group(
+        parent.handle(),
+        "cold-flush-test",
+        &aumid,
+        Vec::new(),
+        callbacks,
+        false,
+        None,
+    )
+    .unwrap();
+    let mut data = 0;
+    // SAFETY: clone the group from the owned hidden parent on this STA.
+    let group = unsafe {
+        assert!(
+            GetWindowSubclass(
+                parent.handle(),
+                Some(parent_proc),
+                SUBCLASS_ID,
+                Some(&mut data)
+            )
+            .as_bool()
+        );
+        Rc::clone(&*(data as *const Rc<Group>))
+    };
+
+    struct FlushOrderTabs {
+        group: Rc<Group>,
+        added: RefCell<Vec<HWND>>,
+        flushes: Cell<usize>,
+        saw_all_added_before_admission: Cell<bool>,
+    }
+    impl Tabs for FlushOrderTabs {
+        fn add(&self, hwnd: HWND) -> Result<()> {
+            self.added.borrow_mut().push(hwnd);
+            Ok(())
+        }
+        fn remove(&self, hwnd: HWND) {
+            self.added.borrow_mut().retain(|old| *old != hwnd);
+        }
+        fn flush_shell(&self) {
+            self.flushes.set(self.flushes.get() + 1);
+            let proxies = self.group.proxies.borrow();
+            if proxies.len() == 2
+                && proxies
+                    .iter()
+                    .all(|p| !p.target.alive.load(Ordering::Acquire))
+            {
+                self.saw_all_added_before_admission.set(true);
+            }
+        }
+    }
+
+    let tabs = Rc::new(FlushOrderTabs {
+        group: group.clone(),
+        added: RefCell::new(Vec::new()),
+        flushes: Cell::new(0),
+        saw_all_added_before_admission: Cell::new(false),
+    });
+
+    // Adding two cold proxies with empty ARTWORK_CACHE must still flush Explorer
+    // BEFORE marking proxies alive / admitting them for cold icon reads.
+    group.reconcile_with(
+        || true,
+        tabs.clone(),
+        &[make("cold-1", "First"), make("cold-2", "Second")],
+    );
+    assert_eq!(tabs.flushes.get(), 1);
+    assert!(tabs.saw_all_added_before_admission.get());
+    assert!(
+        group
+            .proxies
+            .borrow()
+            .iter()
+            .all(|p| p.target.alive.load(Ordering::Acquire))
+    );
+
+    // Updating titles in-place with no adds/removals does not issue extra flushes.
+    group.reconcile_with(
+        || true,
+        tabs.clone(),
+        &[make("cold-1", "First updated"), make("cold-2", "Second")],
+    );
+    assert_eq!(tabs.flushes.get(), 1);
+
+    parent.destroy();
 }

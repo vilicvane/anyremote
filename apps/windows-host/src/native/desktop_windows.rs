@@ -12,10 +12,13 @@ use std::{
 };
 use windows::Win32::{
     Foundation::{
-        E_ACCESSDENIED, GetLastError, HANDLE, HWND, SetLastError, WAIT_OBJECT_0, WAIT_TIMEOUT,
-        WIN32_ERROR,
+        E_ACCESSDENIED, GetLastError, HANDLE, HWND, RECT, SetLastError, WAIT_OBJECT_0,
+        WAIT_TIMEOUT, WIN32_ERROR,
     },
-    Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
+    Graphics::{
+        Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
+        Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow},
+    },
     Security::{
         GetLengthSid, GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, IsValidSid,
         TOKEN_ELEVATION, TOKEN_LINKED_TOKEN, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_STATISTICS,
@@ -28,7 +31,7 @@ use windows::Win32::{
     },
     UI::WindowsAndMessaging::*,
 };
-use windows::core::PWSTR;
+use windows::core::{PWSTR, w};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Login {
@@ -202,25 +205,124 @@ fn has_extent_or_minimized(snapshot: &anyremote_windows_control::WindowSnapshot)
     snapshot.minimized || (snapshot.window.width() > 0 && snapshot.window.height() > 0)
 }
 
-/// True when `window` has a Win32 `GW_OWNER` chain consisting solely of hidden
-/// or zero-extent non-retained top-level stub/helper windows (for example
-/// `StubWindow32`, Delphi `TApplication`, or a hidden notification-area message
-/// HWND), meaning there is no visible parent window to composite `window` into.
-fn has_hidden_owner_chain(
-    window: &DiscoveredWindow,
+const BACKDROP_WORK_AREA_TOLERANCE_PX: i32 = 2;
+
+fn rect_covers_work(rect: anyremote_windows_control::Rect, work: RECT) -> bool {
+    work.right > work.left
+        && work.bottom > work.top
+        && rect.left <= work.left.saturating_add(BACKDROP_WORK_AREA_TOLERANCE_PX)
+        && rect.top <= work.top.saturating_add(BACKDROP_WORK_AREA_TOLERANCE_PX)
+        && rect.right >= work.right.saturating_sub(BACKDROP_WORK_AREA_TOLERANCE_PX)
+        && rect.bottom >= work.bottom.saturating_sub(BACKDROP_WORK_AREA_TOLERANCE_PX)
+}
+
+fn covers_monitor_work(hwnd: HWND, rect: anyremote_windows_control::Rect) -> bool {
+    let Ok(_pixels) = super::PhysicalPixels::new() else {
+        return false;
+    };
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: read-only monitor bounds query in physical pixels for a live HWND.
+    let ok = unsafe {
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        !monitor.is_invalid() && GetMonitorInfoW(monitor, &mut info).as_bool()
+    };
+    ok && rect_covers_work(rect, info.rcWork)
+}
+
+/// True for non-application fullscreen modal dimming scrims and light-dismiss
+/// backdrop layers (such as Windows' `Shell_Dim`, `Shell_SystemDim`,
+/// `Shell_LightDismissOverlay`, any frameless layered popup carrying
+/// `Shell_Dimming_Window_Prop`, or any third-party monitor-covering frameless
+/// `WS_POPUP | WS_EX_LAYERED` uniform-alpha scrim with `LWA_ALPHA < 255` and
+/// no `LWA_COLORKEY`).
+pub(crate) fn is_dimmer_or_dismiss_backdrop(window: &DiscoveredWindow) -> bool {
+    if matches!(
+        window.class_name.as_str(),
+        "Shell_Dim" | "Shell_SystemDim" | "Shell_LightDismissOverlay"
+    ) {
+        return true;
+    }
+    const FRAME_STYLES: u32 =
+        WS_CAPTION.0 | WS_SYSMENU.0 | WS_THICKFRAME.0 | WS_MINIMIZEBOX.0 | WS_MAXIMIZEBOX.0;
+    let snapshot = &window.snapshot;
+    if !snapshot.visible
+        || snapshot.minimized
+        || window.root != snapshot.hwnd
+        || (window.style.0 & WS_CHILD.0) != 0
+        || (window.style.0 & WS_POPUP.0) == 0
+        || (window.style.0 & FRAME_STYLES) != 0
+        || (window.extended_style.0 & (WS_EX_APPWINDOW.0 | WS_EX_TRANSPARENT.0)) != 0
+        || (window.extended_style.0 & WS_EX_LAYERED.0) == 0
+    {
+        return false;
+    }
+    // SAFETY: pure kernel property-table lookup on a live discovered HWND;
+    // sends no cross-process window messages.
+    if !unsafe { GetPropW(window.target.hwnd(), w!("Shell_Dimming_Window_Prop")) }
+        .0
+        .is_null()
+    {
+        return true;
+    }
+    let mut alpha = 255u8;
+    let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
+    // SAFETY: read-only kernel layered-attribute query; succeeds only for
+    // uniform `SetLayeredWindowAttributes` windows (fails cleanly for per-pixel
+    // `UpdateLayeredWindow` and non-LWA DirectComposition surfaces).
+    let has_uniform_alpha = unsafe {
+        GetLayeredWindowAttributes(
+            window.target.hwnd(),
+            None,
+            Some(&mut alpha),
+            Some(&mut flags),
+        )
+    }
+    .is_ok()
+        && (flags.0 & LWA_ALPHA.0) != 0
+        && (flags.0 & LWA_COLORKEY.0) == 0
+        && alpha < 255;
+    has_uniform_alpha && covers_monitor_work(window.target.hwnd(), snapshot.window)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EffectiveOwner {
+    /// Directly unowned (`owner == None && root_owner == hwnd`), or every
+    /// ancestor along `GW_OWNER` is a non-retained hidden/zero-extent stub or
+    /// excluded dimmer/dismiss backdrop.
+    Unowned,
+    /// Reached a live, non-backdrop visible/minimized or retained-root owner.
+    OwnedBy(HWND),
+    /// Cycle, `desktop.unavailable` gap, mismatched `GA_ROOTOWNER`, or
+    /// untracked visible owner: never promote to an independent root.
+    Blocked { unavailable_gap: bool },
+}
+
+/// Walk a `GW_OWNER` chain starting from `first_owner`, skipping any
+/// non-retained hidden/zero-extent top-level stub/proxy or excluded modal
+/// dimmer backdrop until reaching either a real parent window or the top of
+/// the chain.
+pub(crate) fn resolve_owner_chain(
+    self_hwnd: HWND,
+    first_owner: HWND,
     desktop: &DesktopSnapshot,
     by_hwnd: &HashMap<usize, &DiscoveredWindow>,
     mut is_retained_root: impl FnMut(u64) -> bool,
-) -> bool {
-    let Some(mut cursor) = window.snapshot.owner else {
-        return false;
-    };
-    let mut visited = HashSet::from([window.snapshot.hwnd.0 as usize]);
+) -> EffectiveOwner {
+    let mut cursor = first_owner;
+    let mut visited = HashSet::from([self_hwnd.0 as usize]);
     loop {
-        if !visited.insert(cursor.0 as usize)
-            || desktop.unavailable.iter().any(|gap| gap.hwnd == cursor)
-        {
-            return false;
+        if !visited.insert(cursor.0 as usize) {
+            return EffectiveOwner::Blocked {
+                unavailable_gap: false,
+            };
+        }
+        if desktop.unavailable.iter().any(|gap| gap.hwnd == cursor) {
+            return EffectiveOwner::Blocked {
+                unavailable_gap: true,
+            };
         }
         let Some(&owner) = by_hwnd.get(&(cursor.0 as usize)) else {
             // Under `discover_visible()`, untracked permanently hidden stub
@@ -236,45 +338,74 @@ fn has_hidden_owner_chain(
                     && GetAncestor(cursor, GA_PARENT) == desktop_root
             };
             if !hidden_stub {
-                return false;
+                return EffectiveOwner::Blocked {
+                    unavailable_gap: false,
+                };
             }
             // SAFETY: read-only owner link lookup on the verified live hidden stub.
             let next = unsafe { GetWindow(cursor, GW_OWNER) }
                 .ok()
                 .filter(|owner| !owner.0.is_null());
             let Some(next) = next else {
-                break;
+                return EffectiveOwner::Unowned;
             };
             cursor = next;
             continue;
         };
-        if (owner.snapshot.visible && has_extent_or_minimized(&owner.snapshot))
-            || is_retained_root(owner.target.id().value())
-        {
-            return false;
+        if is_retained_root(owner.target.id().value()) {
+            return EffectiveOwner::OwnedBy(owner.snapshot.hwnd);
+        }
+        let transparent_intermediary = !owner.snapshot.visible
+            || !has_extent_or_minimized(&owner.snapshot)
+            || is_dimmer_or_dismiss_backdrop(owner);
+        if !transparent_intermediary {
+            return EffectiveOwner::OwnedBy(owner.snapshot.hwnd);
         }
         let Some(next) = owner.snapshot.owner else {
-            break;
+            return EffectiveOwner::Unowned;
         };
         cursor = next;
     }
-    // Every hop along `GW_OWNER` was verified to be a live hidden/zero-extent
-    // non-retained top-level window up to the chain root; `unchanged()`
-    // re-validates `owner`/`root_owner` against concurrent races.
-    true
 }
 
-/// True when `window` has no visible or retained native owner — either directly
-/// unowned (`owner.is_none() && root_owner == hwnd`) or owned only through a
-/// chain of hidden / zero-extent non-retained stub windows.
+/// Resolve the effective top-level application owner of `window` after
+/// collapsing any intermediate hidden/zero-extent stubs and excluded modal
+/// dimmer backdrops along its `GW_OWNER` chain.
+pub(crate) fn resolve_effective_owner(
+    window: &DiscoveredWindow,
+    desktop: &DesktopSnapshot,
+    by_hwnd: &HashMap<usize, &DiscoveredWindow>,
+    is_retained_root: impl FnMut(u64) -> bool,
+) -> EffectiveOwner {
+    match window.snapshot.owner {
+        None if window.root_owner == window.snapshot.hwnd => EffectiveOwner::Unowned,
+        None => EffectiveOwner::Blocked {
+            unavailable_gap: false,
+        },
+        Some(first_owner) => resolve_owner_chain(
+            window.snapshot.hwnd,
+            first_owner,
+            desktop,
+            by_hwnd,
+            is_retained_root,
+        ),
+    }
+}
+
+/// True when `window` has no visible non-backdrop or retained native owner —
+/// either directly unowned (`owner.is_none() && root_owner == hwnd`) or owned
+/// only through a chain of hidden / zero-extent stubs and excluded modal
+/// dimming backdrops.
 pub(crate) fn is_effectively_unowned(
     window: &DiscoveredWindow,
     desktop: &DesktopSnapshot,
     by_hwnd: &HashMap<usize, &DiscoveredWindow>,
     is_retained_root: impl FnMut(u64) -> bool,
 ) -> bool {
-    (window.snapshot.owner.is_none() && window.root_owner == window.snapshot.hwnd)
-        || has_hidden_owner_chain(window, desktop, by_hwnd, is_retained_root)
+    matches!(
+        resolve_effective_owner(window, desktop, by_hwnd, is_retained_root),
+        EffectiveOwner::Unowned
+    )
 }
 
 /// Windows Shell chrome classes that must never be admitted as standalone
@@ -294,6 +425,7 @@ pub(crate) fn is_universal_shell_chrome_class(class_name: &str) -> bool {
             | "MultitaskingViewFrame"
             | "ForegroundStaging"
             | "Shell_Dim"
+            | "Shell_SystemDim"
             | "Shell_LightDismissOverlay"
     )
 }
@@ -360,6 +492,7 @@ fn ordinary_with_unowned(
         && snapshot.hwnd != shell
         && snapshot.hwnd != desktop
         && window.class_name != "#32768"
+        && !is_dimmer_or_dismiss_backdrop(window)
         && !is_universal_shell_chrome_class(&window.class_name)
         && !is_ime_overlay_class(&window.class_name)
         && !(shell_pid != 0
@@ -379,6 +512,7 @@ fn owned_popup(window: &DiscoveredWindow, shell_pid: u32, shell: HWND, desktop: 
         && window.style.0 & WS_CHILD.0 == 0
         && snapshot.hwnd != shell
         && snapshot.hwnd != desktop
+        && !is_dimmer_or_dismiss_backdrop(window)
         && !matches!(
             window.class_name.as_str(),
             "Windows.UI.Core.CoreWindow" | "Windows.UI.Core.CoreComponentInputSource"
@@ -499,6 +633,7 @@ pub(crate) fn is_same_thread_tool_popup(
         || (window.extended_style.0 & WS_EX_APPWINDOW.0) != 0
         || (window.extended_style.0 & WS_EX_TRANSPARENT.0) != 0
         || is_ime_overlay_class(&window.class_name)
+        || is_dimmer_or_dismiss_backdrop(window)
         || is_universal_shell_chrome_class(&window.class_name)
         || window.class_name == "#32768"
         || (shell_pid != 0
@@ -530,6 +665,7 @@ pub(crate) fn is_frameless_popup(window: &DiscoveredWindow, effectively_unowned:
         && (window.extended_style.0 & WS_EX_APPWINDOW.0) == 0
         && (window.extended_style.0 & WS_EX_TRANSPARENT.0) == 0
         && !is_ime_overlay_class(&window.class_name)
+        && !is_dimmer_or_dismiss_backdrop(window)
         && !is_universal_shell_chrome_class(&window.class_name)
         && window.class_name != "#32768"
         && ((window.extended_style.0 & WS_EX_NOACTIVATE.0) == 0
@@ -561,6 +697,7 @@ pub(crate) fn is_standalone_overlay(
         || snapshot.hwnd == shell
         || snapshot.hwnd == desktop
         || is_ime_overlay_class(&window.class_name)
+        || is_dimmer_or_dismiss_backdrop(window)
         || is_universal_shell_chrome_class(&window.class_name)
         || window.class_name == "ApplicationFrameWindow"
         || (shell_pid != 0
@@ -592,8 +729,11 @@ fn unchanged(
     const DWM_CLOAKED_APP: u32 = 0x1;
     const MAX_UNCLOAKED_CACHE_ENTRIES: usize = 1024;
     const STYLE_MASK: u32 = WS_CHILD.0;
-    let extended_mask =
-        WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0 | WS_EX_APPWINDOW.0 | WS_EX_TRANSPARENT.0;
+    let extended_mask = WS_EX_TOOLWINDOW.0
+        | WS_EX_NOACTIVATE.0
+        | WS_EX_APPWINDOW.0
+        | WS_EX_TRANSPARENT.0
+        | WS_EX_LAYERED.0;
     let target = &window.target;
     target.validate()?;
     let rev_before = target.event_revision();

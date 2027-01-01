@@ -517,19 +517,27 @@ fn refresh_unmapped_smtc() {
 }
 
 pub(super) fn apply(key: &str, asset: &WindowAsset) -> Result<()> {
-    let Some(mapped) = bound(key) else {
-        return Ok(());
-    };
     match asset {
         WindowAsset::Icon(bitmap) => {
+            let valid_bitmap = bitmap.width > 0
+                && bitmap.height > 0
+                && (bitmap.width as usize)
+                    .checked_mul(bitmap.height as usize)
+                    .and_then(|n| n.checked_mul(4))
+                    == Some(bitmap.rgba.len());
+            if valid_bitmap {
+                KEY_ICONS.with_borrow_mut(|cache| {
+                    if cache.len() >= MAX_CACHED_MAPPED_ICONS && !cache.contains_key(key) {
+                        cache.clear();
+                    }
+                    cache.insert(key.to_owned(), bitmap.clone());
+                });
+            }
+            let Some(mapped) = bound(key) else {
+                return Ok(());
+            };
             let backend_id = mapped.backend_id.borrow().clone();
             let icon = Mapped::build_source_icon(mapped.hwnd, &backend_id, bitmap)?;
-            KEY_ICONS.with_borrow_mut(|cache| {
-                if cache.len() >= MAX_CACHED_MAPPED_ICONS && !cache.contains_key(key) {
-                    cache.clear();
-                }
-                cache.insert(key.to_owned(), bitmap.clone());
-            });
             mapped.source_icon.replace(Some(bitmap.clone()));
             mapped.set_icon(Some(Rc::new(icon)));
         }
@@ -537,14 +545,23 @@ pub(super) fn apply(key: &str, asset: &WindowAsset) -> Result<()> {
             KEY_ICONS.with_borrow_mut(|cache| {
                 cache.remove(key);
             });
+            let Some(mapped) = bound(key) else {
+                return Ok(());
+            };
             mapped.source_icon.replace(None);
             mapped.set_icon(None);
         }
         WindowAsset::TaskbarProgress(progress) => {
+            let Some(mapped) = bound(key) else {
+                return Ok(());
+            };
             mapped.progress.set(Some(*progress));
             mapped.update_progress()?;
         }
         WindowAsset::Unavailable(WindowAssetKind::TaskbarProgress) => {
+            let Some(mapped) = bound(key) else {
+                return Ok(());
+            };
             mapped.progress.set(None);
             mapped.update_progress()?;
         }
@@ -714,6 +731,29 @@ mod tests {
                 SendMessageW(reopened, WM_GETICON, Some(WPARAM(ICON_BIG as usize)), None);
             assert_ne!(reopened_icon, fallback);
             DestroyWindow(reopened).unwrap();
+        }
+        // Pre-seeding an icon while the window is still unmapped (e.g. fetched
+        // for taskbar previews or the Launcher UI) populates `KEY_ICONS` so a
+        // subsequent `bind()` starts with the real badged icon immediately.
+        let unmapped_asset = WindowAsset::Icon(WindowBitmap {
+            width: 2,
+            height: 2,
+            rgba: [90, 140, 210, 255].repeat(4),
+        });
+        apply("w-1-9-9", &unmapped_asset).unwrap();
+        let newly_mapped = make();
+        bind(newly_mapped, "studio", Some("w-1-9-9"), None).unwrap();
+        assert!(has_icon("w-1-9-9"));
+        // SAFETY: synchronous cleanup of the test's own hidden HWND.
+        unsafe {
+            let mapped_icon = SendMessageW(
+                newly_mapped,
+                WM_GETICON,
+                Some(WPARAM(ICON_BIG as usize)),
+                None,
+            );
+            assert_ne!(mapped_icon, fallback);
+            DestroyWindow(newly_mapped).unwrap();
         }
         KEY_ICONS.with_borrow_mut(HashMap::clear);
     }

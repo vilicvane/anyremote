@@ -340,7 +340,7 @@ fn flush_shell_tray_queue() {
                 WPARAM(0),
                 LPARAM(0),
                 SMTO_ABORTIFHUNG | SMTO_NORMAL,
-                50,
+                150,
                 None,
             );
         }
@@ -1375,9 +1375,7 @@ impl Group {
 
         // 3. Create and mount newly added unmapped entries into the Remote's
         //    taskbar group (`anchor` remains permanently mounted as item #0).
-        let mut added_count = 0usize;
-        let mut cached_added_hwnds = Vec::new();
-        let mut cached_icon_proxies: Vec<(HWND, Rc<Target>)> = Vec::new();
+        let mut added_proxies: Vec<(HWND, Rc<Target>)> = Vec::new();
         for (index, entry) in desired_entries.iter().enumerate() {
             if surviving_keys.contains(&(entry.window_id.clone(), entry.application_id.clone())) {
                 continue;
@@ -1418,37 +1416,36 @@ impl Group {
             }
             let target = proxy.target.clone();
             self.proxies.borrow_mut().push(proxy);
-            added_count += 1;
-            target.alive.store(true, Ordering::Release);
-            if let Some(remote) = &target.remote {
-                remote.admitted(&target);
-                if remote.has_icon() {
-                    cached_icon_proxies.push((proxy_hwnd, target.clone()));
-                }
-                if remote.has_thumbnail() {
-                    cached_added_hwnds.push(proxy_hwnd);
-                }
-            }
+            added_proxies.push((proxy_hwnd, target));
         }
+        let added_count = added_proxies.len();
         if !current() {
             return removed_meta;
         }
-        if !cached_added_hwnds.is_empty() || !cached_icon_proxies.is_empty() {
+        if !added_proxies.is_empty() {
+            // Always drain Explorer's queued `AddTab` messages before starting
+            // cold icon reads or rotating pre-seeded icons so `WM_SETICON` ->
+            // `HSHELL_REDRAW` cannot race ahead of `AddTab` registration.
             tabs.flush_shell();
-            // Re-apply pre-seeded icons after `AddTab` + `flush_shell` so
-            // Windows 11's XAML taskbar receives a live `HSHELL_REDRAW` icon
-            // update when restoring proxies from cache (e.g. after exiting
-            // Full Desktop mode).
-            for (proxy_hwnd, target) in cached_icon_proxies {
-                if target.alive.load(Ordering::Acquire)
-                    && let Some(remote) = &target.remote
-                {
-                    remote.reapply_installed_icon(proxy_hwnd);
+            for (proxy_hwnd, target) in added_proxies {
+                if !current() {
+                    return removed_meta;
                 }
-            }
-            for proxy_hwnd in cached_added_hwnds {
-                // SAFETY: proxy_hwnd was mounted above and is still live on this STA.
-                let _ = unsafe { DwmInvalidateIconicBitmaps(proxy_hwnd) };
+                target.alive.store(true, Ordering::Release);
+                if let Some(remote) = &target.remote {
+                    // Rotate pre-seeded icons after `AddTab` + `flush_shell` so
+                    // Windows 11's XAML taskbar receives a live `HSHELL_REDRAW`
+                    // icon update when restoring proxies from cache (e.g. after
+                    // exiting Full Desktop mode).
+                    if remote.has_icon() {
+                        remote.reapply_installed_icon(proxy_hwnd);
+                    }
+                    if remote.has_thumbnail() {
+                        // SAFETY: proxy_hwnd was mounted above and is still live on this STA.
+                        let _ = unsafe { DwmInvalidateIconicBitmaps(proxy_hwnd) };
+                    }
+                    remote.admitted(&target);
+                }
             }
         }
         self.entries.replace(next_entries.to_vec());
