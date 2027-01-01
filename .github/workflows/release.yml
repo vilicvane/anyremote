@@ -180,16 +180,41 @@ jobs:
           fi
           ls -lh release-assets
 
+          retry() {
+            local delays=(5 15 30)
+            local attempt=1
+            while true; do
+              if "$@"; then
+                return 0
+              fi
+              if [ "$attempt" -gt "${#delays[@]}" ]; then
+                echo "Command failed after $attempt attempts: $*" >&2
+                return 1
+              fi
+              local wait_s="${delays[$((attempt - 1))]}"
+              echo "Command failed (attempt $attempt); retrying in ${wait_s}s: $*" >&2
+              sleep "$wait_s"
+              attempt=$((attempt + 1))
+            done
+          }
+
+          upload_assets() {
+            local tag="$1"
+            shift
+            for file in "$@"; do
+              retry gh release upload "$tag" "$file" --clobber
+            done
+          }
+
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             TAG="${GITHUB_REF_NAME}"
-            if gh release view "$TAG" >/dev/null 2>&1; then
-              gh release upload "$TAG" "${files[@]}" --clobber
-            else
-              gh release create "$TAG" "${files[@]}" \
+            if ! gh release view "$TAG" >/dev/null 2>&1; then
+              retry gh release create "$TAG" \
                 --draft \
                 --title "AnyRemote ${TAG}" \
                 --generate-notes
             fi
+            upload_assets "$TAG" "${files[@]}"
           else
             SHORT_SHA="${GITHUB_SHA:0:7}"
             COMMIT_MSG="$(git log -1 --pretty=%s "${GITHUB_SHA}")"
@@ -197,22 +222,29 @@ jobs:
             NOTES="$(printf 'Rolling build from `main` (`%s`: %s).\n\nBuilt at %s.\n\n- **Windows x64**: `anyremote-windows-x64-setup.exe` (installer, includes Host service binaries) / `anyremote-windows-x64-portable.zip` (portable)\n- **Windows ARM64**: `anyremote-windows-arm64-setup.exe` (installer, e.g. Surface Pro 11) / `anyremote-windows-arm64-portable.zip` (portable)\n- **Checksums**: `SHA256SUMS.txt`\n' "$SHORT_SHA" "$COMMIT_MSG" "$BUILT_AT")"
 
             git tag -f latest "${GITHUB_SHA}"
-            git push -f origin refs/tags/latest
+            retry git push -f origin refs/tags/latest
 
             if gh release view latest >/dev/null 2>&1; then
+              # Upload replacements first (`--clobber`) so a transient upload
+              # failure never leaves the `latest` release empty, then prune any
+              # obsolete assets not present in the new build.
+              upload_assets latest "${files[@]}"
+              existing_assets="$(retry gh release view latest --json assets --jq '.assets[].name')"
               while IFS= read -r existing_asset; do
-                [ -n "$existing_asset" ] && gh release delete-asset latest "$existing_asset" -y
-              done < <(gh release view latest --json assets --jq '.assets[].name')
+                if [ -n "$existing_asset" ] && [ ! -e "release-assets/$existing_asset" ]; then
+                  retry gh release delete-asset latest "$existing_asset" -y
+                fi
+              done <<< "$existing_assets"
 
-              gh release upload latest "${files[@]}" --clobber
-              gh release edit latest \
+              retry gh release edit latest \
                 --title "AnyRemote (latest)" \
                 --notes "$NOTES" \
                 --latest
             else
-              gh release create latest "${files[@]}" \
+              retry gh release create latest \
                 --title "AnyRemote (latest)" \
                 --notes "$NOTES" \
                 --latest
+              upload_assets latest "${files[@]}"
             fi
           fi
