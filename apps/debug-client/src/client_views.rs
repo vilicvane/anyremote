@@ -2386,7 +2386,7 @@ impl Client {
     }
 }
 
-fn can_suspend_for_desktop(slot: &ViewSlot, core: &ClientCore) -> bool {
+pub(super) fn can_suspend_for_desktop(slot: &ViewSlot, core: &ClientCore) -> bool {
     let Some(window_id) = slot.window_id else {
         return false;
     };
